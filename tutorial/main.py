@@ -9,4 +9,3 @@ headers = {
     "x-api-key":os.environ["NVIDIA_API_KEY"],
     ""
 }
-

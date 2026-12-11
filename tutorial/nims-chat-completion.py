@@ -1,4 +1,5 @@
 """nims-chat-completion.py"""
+
 import json
 import os
 import urllib.error
@@ -8,8 +9,9 @@ import urllib.request
 URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 from dotenv import load_dotenv
+
 load_dotenv()  # reads .env from the current working directory
-API_KEY = os.environ.get("NVIDIA_API_KEY"); # print(API_KEY)
+API_KEY = os.environ.get("NVIDIA_API_KEY")  # print(API_KEY)
 
 # Checking Available Models
 # req = urllib.request.Request(
@@ -37,18 +39,15 @@ headers = {
 # 2. Requesting Body (Non-streaming JSON)
 payload = {
     "model": "nvidia/nemotron-3-ultra-550b-a55b",
-    "messages": [
-        {"role": "user", "content": user_prompt}
-    ],
+    "messages": [{"role": "user", "content": user_prompt}],
     "temperature": 1,
     "top_p": 0.95,
     "max_tokens": 512,
     "reasoning_effort": "high",
     "reasoning_budget": 16384,
     "seed": 42,
-    "stream": False
+    "stream": False,
 }
-
 
 
 # Encode dict -> JSON string -> UTF-8 bytes for HTTP transport
@@ -62,7 +61,7 @@ req = urllib.request.Request(
     method="POST",
 )
 
-try: 
+try:
     with urllib.request.urlopen(req, timeout=60) as resp:
         raw_bytes = resp.read()
         result = json.loads(raw_bytes.decode("utf-8"))
@@ -72,16 +71,16 @@ try:
 
         # Reasoning models may populate 'reasoning_content' alongside 'content'
         if message.get("reasoning_content"):
-            print("\n","--- REASONING ---")
-            print(message["reasoning_content"],"\n")
+            print("\n", "--- REASONING ---")
+            print(message["reasoning_content"], "\n")
 
         print("--- ANSWER ---")
-        print(message["content"],"\n")
+        print(message["content"], "\n")
 
         print("\n--- USAGE ---")
         print(result.get("usage"))
 
-except  urllib.error.HTTPError as e:
-    #Crucial for Debugging: read the server's JSON error body on 401/403/429
-    error_body=e.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as e:
+    # Crucial for Debugging: read the server's JSON error body on 401/403/429
+    error_body = e.read().decode("utf-8", errors="replace")
     print(f"HTTP {e.code} {e.reason}:\n{error_body}")
