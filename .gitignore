@@ -10,3 +10,4 @@ wheels/
 .venv
 .env
 .python-version
+setup-llm-lab.log
