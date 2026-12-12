@@ -39,9 +39,14 @@ TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
 
-# -----------------------------------------------------------------------------
-# Helper Functions
-# -----------------------------------------------------------------------------
+# Mode flags
+VERIFY_ONLY=false
+VERIFY_GPU_ONLY=false
+SKIP_GPU=false
+SKIP_DOCKER=false
+SKIP_LLM_TOOLS=false
+ASSUME_YES=false
+DRY_RUN=false
 log() {
     local level="$1"; shift
     local msg="$*"
@@ -960,6 +965,140 @@ INSTALLEOF
     assert_file_exists "${dotfiles_dir}/install.sh" "dotfiles install.sh"
 }
 
+run_gpu_verification() {
+    section "GPU VERIFICATION"
+    
+    info "Running GPU-only verification suite..."
+    
+    # Detect GPU hardware
+    local has_nvidia=false
+    local has_amd=false
+    
+    if lspci | grep -qi nvidia; then
+        has_nvidia=true
+        local nvidia_gpu_info
+        nvidia_gpu_info=$(lspci | grep -i nvidia | head -1)
+        info "NVIDIA GPU detected: ${nvidia_gpu_info}"
+    fi
+    if lspci | grep -qi "amd\|advanced micro devices"; then
+        has_amd=true
+        local amd_gpu_info
+        amd_gpu_info=$(lspci | grep -i "amd\|advanced micro devices" | grep -i "vga\|3d\|display" | head -1)
+        info "AMD GPU detected: ${amd_gpu_info}"
+    fi
+    
+    if [[ "${has_nvidia}" == "false" && "${has_amd}" == "false" ]]; then
+        warn "No NVIDIA or AMD GPU detected"
+        skip_test "GPU hardware detection"
+        print_summary
+        return 0
+    fi
+    
+    # Check Secure Boot
+    if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+        warn "Secure Boot is ENABLED - GPU kernel modules may fail to load"
+    fi
+    
+    # NVIDIA verification
+    if [[ "${has_nvidia}" == "true" ]]; then
+        info "--- NVIDIA GPU Verification ---"
+        
+        if assert_cmd nvidia-smi "nvidia-smi"; then
+            local driver_version
+            driver_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1) || driver_version="unknown"
+            ok "NVIDIA Driver: ${driver_version}"
+            local gpu_count
+            gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l) || gpu_count=0
+            ok "GPUs detected: ${gpu_count}"
+            nvidia-smi -L 2>/dev/null | while read -r line; do info "  ${line}"; done
+        fi
+        
+        if assert_cmd nvcc "nvcc"; then
+            local cuda_version
+            cuda_version=$(nvcc --version | grep "release" | sed 's/.*release \([0-9.]*\).*/\1/') || cuda_version="unknown"
+            ok "CUDA Toolkit: ${cuda_version}"
+        fi
+        
+        # Docker GPU runtime
+        info "Testing Docker GPU runtime..."
+        if ( run docker run --rm --gpus all nvidia/cuda:12.6-base-ubuntu24.04 nvidia-smi 2>/dev/null | grep -q "NVIDIA-SMI" ); then
+            ok "Docker --gpus all works"
+        else
+            warn "Docker GPU test failed (may need reboot after driver install)"
+        fi
+        
+        # PyTorch CUDA (skipped in verify-only to avoid long installs)
+        if [[ "${VERIFY_ONLY}" != "true" ]] && command -v uv >/dev/null 2>&1; then
+            info "Testing PyTorch CUDA..."
+            local test_project="${HOME}/gpu-test-pytorch-verify"
+            ( run "rm -rf ${test_project}" ) || true
+            ( run "uv init ${test_project} --python 3.12" ) || true
+            cd "${test_project}"
+            if ( run "uv add torch --index-url https://download.pytorch.org/whl/cu124" >/dev/null 2>&1 ); then
+                if ( run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}, GPU: {torch.cuda.is_available()}\")'" 2>/dev/null ); then
+                    ok "PyTorch CUDA working"
+                else
+                    warn "PyTorch CUDA not available"
+                fi
+            else
+                warn "PyTorch CUDA install failed"
+            fi
+            cd "${HOME}"
+            ( run "rm -rf ${test_project}" ) || true
+        else
+            skip_test "PyTorch CUDA (skipped in verify mode)"
+        fi
+    fi
+    
+    # AMD ROCm verification
+    if [[ "${has_amd}" == "true" ]]; then
+        info "--- AMD ROCm Verification ---"
+        
+        if assert_cmd rocminfo "rocminfo"; then
+            local gpu_count
+            gpu_count=$(rocminfo 2>/dev/null | grep -c "Device Type:.*GPU" || echo 0)
+            ok "ROCm GPUs detected: ${gpu_count}"
+        fi
+        
+        if assert_cmd /opt/rocm/bin/hipcc "hipcc"; then
+            local hip_version
+            hip_version=$(/opt/rocm/bin/hipcc --version 2>/dev/null | head -1) || hip_version="unknown"
+            ok "HIP: ${hip_version}"
+        fi
+        
+        # PyTorch ROCm (skipped in verify-only)
+        if [[ "${VERIFY_ONLY}" != "true" ]] && command -v uv >/dev/null 2>&1; then
+            info "Testing PyTorch ROCm..."
+            local test_project="${HOME}/gpu-test-rocm-verify"
+            ( run "rm -rf ${test_project}" ) || true
+            ( run "uv init ${test_project} --python 3.12" ) || true
+            cd "${test_project}"
+            if ( run "uv add torch --index-url https://download.pytorch.org/whl/rocm6.2" >/dev/null 2>&1 ); then
+                if ( run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, ROCm: {torch.version.hip}, GPU: {torch.cuda.is_available()}\")'" 2>/dev/null ); then
+                    ok "PyTorch ROCm working"
+                else
+                    warn "PyTorch ROCm not available"
+                fi
+            else
+                warn "PyTorch ROCm install failed"
+            fi
+            cd "${HOME}"
+            ( run "rm -rf ${test_project}" ) || true
+        else
+            skip_test "PyTorch ROCm (skipped in verify mode)"
+        fi
+    fi
+    
+    # Container GPU support check
+    info "--- Container GPU Support ---"
+    assert_cmd docker "docker"
+    if systemctl is-active --quiet docker 2>/dev/null; then
+        assert_service_active docker "Docker daemon"
+    fi
+    
+    print_summary
+}
+
 run_verification() {
     section "14. COMPREHENSIVE VERIFICATION"
     
@@ -1134,6 +1273,7 @@ OPTIONS:
     --skip-gpu          Skip GPU driver installation
     --skip-docker       Skip Docker installation
     --skip-llm-tools    Skip LLM-specific tools (Ollama, llama.cpp, HF Hub)
+    --verify-gpu        Run GPU verification only (no installation)
     -y, --yes           Assume yes for all prompts
     --dry-run           Show what would be done without executing
     -h, --help          Show this help
@@ -1141,6 +1281,7 @@ OPTIONS:
 EXAMPLES:
     $0                      # Full install + verify
     $0 --verify             # Only run verification checks
+    $0 --verify-gpu         # Only run GPU verification
     $0 --skip-gpu -y        # Full install without GPU, no prompts
     $0 --dry-run            # Preview actions
 
@@ -1152,6 +1293,7 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             --verify) VERIFY_ONLY=true ;;
+            --verify-gpu) VERIFY_GPU_ONLY=true ;;
             --skip-gpu) SKIP_GPU=true ;;
             --skip-docker) SKIP_DOCKER=true ;;
             --skip-llm-tools) SKIP_LLM_TOOLS=true ;;
@@ -1171,6 +1313,12 @@ main() {
     echo "=== LLM Lab Setup Started: $(date) ===" > "${LOG_FILE}"
     
     detect_os
+    
+    if [[ "${VERIFY_GPU_ONLY}" == "true" ]]; then
+        info "Running in GPU VERIFICATION ONLY mode"
+        run_gpu_verification
+        exit $?
+    fi
     
     if [[ "${VERIFY_ONLY}" == "true" ]]; then
         info "Running in VERIFICATION ONLY mode"
