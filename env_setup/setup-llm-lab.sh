@@ -90,7 +90,7 @@ assert_cmd() {
     else
         err "${desc} (command not found: ${cmd})"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0  # Don't exit on failure during verification
     fi
 }
 
@@ -106,7 +106,7 @@ assert_cmd_output() {
     else
         err "${desc} (pattern '${expected_pattern}' not found in output)"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0  # Don't exit on failure during verification
     fi
 }
 
@@ -121,7 +121,7 @@ assert_file_exists() {
     else
         err "${desc} (file not found: ${file})"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0
     fi
 }
 
@@ -136,7 +136,7 @@ assert_dir_exists() {
     else
         err "${desc} (directory not found: ${dir})"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0
     fi
 }
 
@@ -152,7 +152,7 @@ assert_group_member() {
     else
         err "${desc}"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0
     fi
 }
 
@@ -167,7 +167,7 @@ assert_service_active() {
     else
         err "${desc} (systemctl is-active ${service} failed)"
         TESTS_FAILED=$((TESTS_FAILED + 1))
-        return 1
+        return 0
     fi
 }
 
@@ -282,45 +282,6 @@ install_core_tools() {
     assert_cmd unzip "unzip"
     assert_cmd tree "tree"
     assert_cmd ncdu "ncdu"
-}
-
-install_shell_zsh() {
-    section "2. SHELL: ZSH + OH MY ZSH"
-    
-    info "Installing zsh..."
-    pkg_install zsh
-    
-    info "Setting zsh as default shell..."
-    local zsh_path
-    zsh_path=$(which zsh)
-    if [[ "${SHELL}" != "${zsh_path}" ]]; then
-        run "chsh -s ${zsh_path}"
-        ok "Default shell changed to ${zsh_path} (requires re-login)"
-    else
-        ok "zsh already default shell"
-    fi
-    
-    info "Installing Oh My Zsh (unattended)..."
-    if [[ ! -d "${HOME}/.oh-my-zsh" ]]; then
-        RUNZSH=no CHSH=no run sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
-    else
-        info "Oh My Zsh already installed"
-    fi
-    
-    info "Installing extra plugins..."
-    local zsh_custom="${ZSH_CUSTOM:-${HOME}/.oh-my-zsh/custom}"
-    if [[ ! -d "${zsh_custom}/plugins/zsh-autosuggestions" ]]; then
-        run git clone https://github.com/zsh-users/zsh-autosuggestions "${zsh_custom}/plugins/zsh-autosuggestions"
-    fi
-    if [[ ! -d "${zsh_custom}/plugins/zsh-syntax-highlighting" ]]; then
-        run git clone https://github.com/zsh-users/zsh-syntax-highlighting "${zsh_custom}/plugins/zsh-syntax-highlighting"
-    fi
-    
-    # Verify
-    assert_cmd zsh "zsh"
-    assert_dir_exists "${HOME}/.oh-my-zsh" "Oh My Zsh directory"
-    assert_dir_exists "${zsh_custom}/plugins/zsh-autosuggestions" "zsh-autosuggestions plugin"
-    assert_dir_exists "${zsh_custom}/plugins/zsh-syntax-highlighting" "zsh-syntax-highlighting plugin"
 }
 
 install_docker() {
@@ -582,23 +543,32 @@ install_gpu_support() {
     
     if [[ "${SKIP_GPU}" == "true" ]]; then
         warn "Skipping GPU setup (--skip-gpu)"
-        skip_test "NVIDIA driver"
+        skip_test "NVIDIA driver detection"
+        skip_test "NVIDIA driver installation"
         skip_test "CUDA toolkit"
         skip_test "NVIDIA Container Toolkit"
-        skip_test "AMD ROCm"
+        skip_test "Docker GPU runtime"
+        skip_test "PyTorch CUDA"
+        skip_test "AMD ROCm detection"
+        skip_test "AMD ROCm installation"
         return
     fi
     
-    # Detect GPU
+    # Detect GPU hardware
     local has_nvidia=false
     local has_amd=false
+    local nvidia_gpu_info=""
+    local amd_gpu_info=""
+    
     if lspci | grep -qi nvidia; then
         has_nvidia=true
-        info "NVIDIA GPU detected"
+        nvidia_gpu_info=$(lspci | grep -i nvidia | head -1)
+        info "NVIDIA GPU detected: ${nvidia_gpu_info}"
     fi
     if lspci | grep -qi "amd\|advanced micro devices"; then
         has_amd=true
-        info "AMD GPU detected"
+        amd_gpu_info=$(lspci | grep -i "amd\|advanced micro devices" | grep -i "vga\|3d\|display" | head -1)
+        info "AMD GPU detected: ${amd_gpu_info}"
     fi
     
     if [[ "${has_nvidia}" == "false" && "${has_amd}" == "false" ]]; then
@@ -607,31 +577,205 @@ install_gpu_support() {
         return
     fi
     
-    if [[ "${has_nvidia}" == "true" && is_ubuntu ]]; then
-        info "Installing NVIDIA driver + CUDA toolkit..."
-        pkg_update
-        pkg_install nvidia-driver-560 nvidia-cuda-toolkit
-        
-        info "Installing NVIDIA Container Toolkit..."
-        run "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
-        run "curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list"
-        pkg_update
-        pkg_install nvidia-container-toolkit
-        run_sudo "nvidia-ctk runtime configure --runtime=docker"
-        run_sudo "systemctl restart docker"
-        
-        assert_cmd nvidia-smi "nvidia-smi"
-        assert_cmd nvcc "nvcc (CUDA)"
-        assert_cmd_output "nvidia-smi" "NVIDIA-SMI" "nvidia-smi works"
+    # Check for Secure Boot (breaks unsigned kernel modules)
+    if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+        warn "Secure Boot is ENABLED - NVIDIA/AMD kernel modules may fail to load"
+        warn "Disable Secure Boot in BIOS or enroll MOK for driver signing"
     fi
     
-    if [[ "${has_amd}" == "true" && is_ubuntu ]]; then
-        info "Installing AMD ROCm..."
-        pkg_install rocm
-        run_sudo "usermod -aG render,video ${USER}"
-        
-        assert_cmd rocminfo "rocminfo"
-        assert_cmd /opt/rocm/bin/hipcc "hipcc (ROCm)"
+    # --- NVIDIA Setup ---
+    if [[ "${has_nvidia}" == "true" ]]; then
+        if is_ubuntu; then
+            install_nvidia_ubuntu
+        elif is_fedora; then
+            install_nvidia_fedora
+        else
+            warn "NVIDIA install not automated for this distro (${OS_ID})"
+        fi
+    fi
+    
+    # --- AMD ROCm Setup ---
+    if [[ "${has_amd}" == "true" ]]; then
+        if is_ubuntu; then
+            install_rocm_ubuntu
+        elif is_fedora; then
+            install_rocm_fedora
+        else
+            warn "ROCm install not automated for this distro (${OS_ID})"
+        fi
+    fi
+}
+
+install_nvidia_ubuntu() {
+    info "=== NVIDIA Setup (Ubuntu) ==="
+    
+    # Step 1: Install driver using ubuntu-drivers (handles kernel version matching)
+    info "Step 1/4: Installing recommended NVIDIA driver..."
+    run_sudo "ubuntu-drivers autoinstall" || {
+        warn "ubuntu-drivers autoinstall failed, trying manual driver install..."
+        pkg_update
+        pkg_install nvidia-driver-560 nvidia-cuda-toolkit
+    }
+    
+    # Step 2: Install CUDA toolkit (if not already installed by driver)
+    info "Step 2/4: Ensuring CUDA toolkit..."
+    if ! command -v nvcc >/dev/null 2>&1; then
+        pkg_install nvidia-cuda-toolkit
+    else
+        ok "nvcc already available: $(nvcc --version | head -1)"
+    fi
+    
+    # Step 3: NVIDIA Container Toolkit
+    info "Step 3/4: Installing NVIDIA Container Toolkit..."
+    run "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
+    run "curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list"
+    pkg_update
+    pkg_install nvidia-container-toolkit
+    
+    info "Configuring Docker GPU runtime..."
+    run_sudo "nvidia-ctk runtime configure --runtime=docker"
+    run_sudo "systemctl restart docker"
+    
+    # Step 4: Verification
+    info "Step 4/4: Verifying NVIDIA setup..."
+    verify_nvidia_setup
+}
+
+install_nvidia_fedora() {
+    info "=== NVIDIA Setup (Fedora) ==="
+    
+    info "Enabling RPM Fusion repositories..."
+    run_sudo "dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-\$(rpm -E %fedora).noarch.rpm"
+    
+    info "Installing NVIDIA driver (akmod for kernel updates)..."
+    run_sudo "dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda"
+    
+    info "Installing NVIDIA Container Toolkit..."
+    run_sudo "dnf config-manager --add-repo https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo"
+    run_sudo "dnf install -y nvidia-container-toolkit"
+    run_sudo "nvidia-ctk runtime configure --runtime=docker"
+    run_sudo "systemctl restart docker"
+    
+    verify_nvidia_setup
+}
+
+verify_nvidia_setup() {
+    info "--- NVIDIA Verification ---"
+    
+    # 1. Driver loaded
+    if assert_cmd nvidia-smi "nvidia-smi"; then
+        local driver_version
+        driver_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+        ok "NVIDIA Driver: ${driver_version}"
+    fi
+    
+    # 2. GPU visible
+    local gpu_count
+    gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l)
+    if [[ ${gpu_count} -gt 0 ]]; then
+        ok "GPUs detected: ${gpu_count}"
+        nvidia-smi -L | while read -r line; do info "  ${line}"; done
+    else
+        err "No GPUs visible to nvidia-smi (driver not loaded or Secure Boot issue)"
+    fi
+    
+    # 3. CUDA toolkit
+    if assert_cmd nvcc "nvcc"; then
+        local cuda_version
+        cuda_version=$(nvcc --version | grep "release" | sed 's/.*release \([0-9.]*\).*/\1/')
+        ok "CUDA Toolkit: ${cuda_version}"
+    fi
+    
+    # 4. Docker GPU runtime
+    info "Testing Docker GPU runtime..."
+    if run docker run --rm --gpus all nvidia/cuda:12.6-base-ubuntu24.04 nvidia-smi 2>/dev/null | grep -q "NVIDIA-SMI"; then
+        ok "Docker --gpus all works"
+    else
+        warn "Docker GPU test failed (may need reboot after driver install)"
+    fi
+    
+    # 5. PyTorch CUDA (if uv available)
+    if command -v uv >/dev/null 2>&1; then
+        info "Testing PyTorch CUDA..."
+        local test_project="${HOME}/gpu-test-pytorch"
+        run "rm -rf ${test_project}"
+        run "uv init ${test_project} --python 3.12"
+        cd "${test_project}"
+        if run "uv add torch --index-url https://download.pytorch.org/whl/cu124" >/dev/null 2>&1; then
+            if run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}, GPU: {torch.cuda.is_available()}, Device: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"CPU\"}\")'" 2>/dev/null; then
+                ok "PyTorch CUDA working"
+            else
+                warn "PyTorch installed but CUDA not available"
+            fi
+        else
+            warn "PyTorch CUDA install failed"
+        fi
+        cd "${HOME}"
+        run "rm -rf ${test_project}"
+    fi
+}
+
+install_rocm_ubuntu() {
+    info "=== AMD ROCm Setup (Ubuntu) ==="
+    
+    # Add ROCm repository
+    info "Adding ROCm repository..."
+    run "curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg"
+    run "echo \"deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.2/ noble main\" | sudo tee /etc/apt/sources.list.d/rocm.list"
+    pkg_update
+    
+    info "Installing ROCm..."
+    pkg_install rocm
+    
+    info "Adding user to render/video groups..."
+    run_sudo "usermod -aG render,video ${USER}"
+    
+    verify_rocm_setup
+}
+
+install_rocm_fedora() {
+    info "=== AMD ROCm Setup (Fedora) ==="
+    
+    info "Adding ROCm repository..."
+    run_sudo "dnf config-manager --add-repo https://repo.radeon.com/rocm/yum/6.2/"
+    run_sudo "dnf install -y rocm"
+    
+    run_sudo "usermod -aG render,video ${USER}"
+    
+    verify_rocm_setup
+}
+
+verify_rocm_setup() {
+    info "--- ROCm Verification ---"
+    
+    if assert_cmd rocminfo "rocminfo"; then
+        local gpu_count
+        gpu_count=$(rocminfo 2>/dev/null | grep -c "Device Type:.*GPU" || echo 0)
+        ok "ROCm GPUs detected: ${gpu_count}"
+    fi
+    
+    if assert_cmd /opt/rocm/bin/hipcc "hipcc"; then
+        local hip_version
+        hip_version=$(/opt/rocm/bin/hipcc --version 2>/dev/null | head -1)
+        ok "HIP: ${hip_version}"
+    fi
+    
+    # Test PyTorch ROCm
+    if command -v uv >/dev/null 2>&1; then
+        info "Testing PyTorch ROCm..."
+        local test_project="${HOME}/gpu-test-rocm"
+        run "rm -rf ${test_project}"
+        run "uv init ${test_project} --python 3.12"
+        cd "${test_project}"
+        if run "uv add torch --index-url https://download.pytorch.org/whl/rocm6.2" >/dev/null 2>&1; then
+            if run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, ROCm: {torch.version.hip}, GPU: {torch.cuda.is_available()}\")'" 2>/dev/null; then
+                ok "PyTorch ROCm working"
+            else
+                warn "PyTorch ROCm installed but GPU not available"
+            fi
+        fi
+        cd "${HOME}"
+        run "rm -rf ${test_project}"
     fi
 }
 
@@ -728,29 +872,23 @@ setup_dotfiles() {
     mkdir -p "${dotfiles_dir}/.config/code"
     mkdir -p "${dotfiles_dir}/.ssh"
     
-    # Create sample .zshrc
-    cat > "${dotfiles_dir}/.zshrc" <<'ZSHEOF'
+    # Create sample .bashrc
+    cat > "${dotfiles_dir}/.bashrc" <<'BASHEOF'
 # LLM Lab dotfiles - sourced by install.sh
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-# Oh My Zsh
-export ZSH="$HOME/.oh-my-zsh"
-ZSH_THEME="robbyrussell"
-plugins=(git docker docker-compose kubectl node npm python uv rust fzf zsh-autosuggestions zsh-syntax-highlighting command-not-found)
-source $ZSH/oh-my-zsh.sh
-
 # fzf
-source <(fzf --zsh)
+source <(fzf --bash)
 
-# zoxide
-eval "$(zoxide init zsh)"
+# zoxide (smart cd)
+eval "$(zoxide init bash)"
 
-# eza
+# eza (modern ls)
 alias ls='eza --icons --group-directories-first'
 alias ll='eza -l --icons --git'
 alias lt='eza --tree --icons'
 
-# bat
+# bat (cat with syntax highlighting)
 alias cat='bat --paging=never'
 
 # ripgrep
@@ -776,7 +914,10 @@ alias ga='git add'
 alias gc='git commit'
 alias gp='git push'
 alias gl='git pull'
-ZSHEOF
+
+# Better prompt
+PS1='\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+BASHEOF
     
     # Create sample .gitconfig
     cat > "${dotfiles_dir}/.gitconfig" <<'GITEOF'
@@ -804,21 +945,17 @@ GITEOF
 set -euo pipefail
 DOTFILES="$HOME/dotfiles"
 
-ln -sf "$DOTFILES/.zshrc" "$HOME/.zshrc"
+ln -sf "$DOTFILES/.bashrc" "$HOME/.bashrc"
 ln -sf "$DOTFILES/.gitconfig" "$HOME/.gitconfig"
 mkdir -p "$HOME/.ssh" && ln -sf "$DOTFILES/.ssh/config" "$HOME/.ssh/config"
 mkdir -p "$HOME/.config" && ln -sf "$DOTFILES/.config/nvim" "$HOME/.config/nvim"
 
-if [[ ! -d "$HOME/.oh-my-zsh" ]]; then
-    RUNZSH=no CHSH=no sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
-fi
-
-echo "Dotfiles linked. Restart shell or run: exec zsh"
+echo "Dotfiles linked. Restart shell or run: exec bash"
 INSTALLEOF
     chmod +x "${dotfiles_dir}/install.sh"
     
     assert_dir_exists "${dotfiles_dir}" "dotfiles directory"
-    assert_file_exists "${dotfiles_dir}/.zshrc" "dotfiles .zshrc"
+    assert_file_exists "${dotfiles_dir}/.bashrc" "dotfiles .bashrc"
     assert_file_exists "${dotfiles_dir}/.gitconfig" "dotfiles .gitconfig"
     assert_file_exists "${dotfiles_dir}/install.sh" "dotfiles install.sh"
 }
@@ -837,13 +974,22 @@ run_verification() {
     assert_cmd tree "tree"
     assert_cmd ncdu "ncdu"
     
-    # Shell
-    assert_cmd zsh "zsh"
-    assert_dir_exists "${HOME}/.oh-my-zsh" "Oh My Zsh"
+    # Shell (Bash with modern tooling)
+    assert_cmd bash "bash"
+    assert_cmd fzf "fzf"
+    assert_cmd zoxide "zoxide"
     
     # Containers
     assert_cmd docker "docker"
-    assert_cmd docker-compose "docker-compose"
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        ok "docker compose (plugin)"
+        TESTS_TOTAL=$((TESTS_TOTAL + 1))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        err "docker compose (plugin)"
+        TESTS_TOTAL=$((TESTS_TOTAL + 1))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
     if systemctl is-active --quiet docker 2>/dev/null; then
         assert_service_active docker "Docker daemon"
     fi
@@ -887,11 +1033,82 @@ run_verification() {
     # GPU (if not skipped)
     if [[ "${SKIP_GPU}" != "true" ]]; then
         if lspci | grep -qi nvidia; then
-            assert_cmd nvidia-smi "nvidia-smi"
-            assert_cmd nvcc "nvcc"
+            info "--- NVIDIA GPU Verification ---"
+            if assert_cmd nvidia-smi "nvidia-smi"; then
+                local driver_version
+                driver_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1) || driver_version="unknown"
+                ok "NVIDIA Driver: ${driver_version}"
+                local gpu_count
+                gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l) || gpu_count=0
+                ok "GPUs detected: ${gpu_count}"
+            fi
+            if assert_cmd nvcc "nvcc"; then
+                local cuda_version
+                cuda_version=$(nvcc --version | grep "release" | sed 's/.*release \([0-9.]*\).*/\1/') || cuda_version="unknown"
+                ok "CUDA Toolkit: ${cuda_version}"
+            fi
+            # Docker GPU runtime
+            info "Testing Docker GPU runtime..."
+            if ( run docker run --rm --gpus all nvidia/cuda:12.6-base-ubuntu24.04 nvidia-smi 2>/dev/null | grep -q "NVIDIA-SMI" ); then
+                ok "Docker --gpus all works"
+            else
+                warn "Docker GPU test failed (may need reboot after driver install)"
+            fi
+            # PyTorch CUDA (only during install, skip in verify-only mode)
+            if [[ "${VERIFY_ONLY}" != "true" ]] && command -v uv >/dev/null 2>&1; then
+                info "Testing PyTorch CUDA..."
+                local test_project="${HOME}/gpu-test-pytorch-verify"
+                ( run "rm -rf ${test_project}" ) || true
+                ( run "uv init ${test_project} --python 3.12" ) || true
+                cd "${test_project}"
+                if ( run "uv add torch --index-url https://download.pytorch.org/whl/cu124" >/dev/null 2>&1 ); then
+                    if ( run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}, GPU: {torch.cuda.is_available()}\")'" 2>/dev/null ); then
+                        ok "PyTorch CUDA working"
+                    else
+                        warn "PyTorch CUDA not available"
+                    fi
+                else
+                    warn "PyTorch CUDA install failed"
+                fi
+                cd "${HOME}"
+                ( run "rm -rf ${test_project}" ) || true
+            elif [[ "${VERIFY_ONLY}" == "true" ]]; then
+                skip_test "PyTorch CUDA (skipped in verify-only mode)"
+            fi
         fi
         if lspci | grep -qi "amd\|advanced micro devices"; then
-            assert_cmd rocminfo "rocminfo"
+            info "--- AMD ROCm Verification ---"
+            if assert_cmd rocminfo "rocminfo"; then
+                local gpu_count
+                gpu_count=$(rocminfo 2>/dev/null | grep -c "Device Type:.*GPU" || echo 0)
+                ok "ROCm GPUs detected: ${gpu_count}"
+            fi
+            if assert_cmd /opt/rocm/bin/hipcc "hipcc"; then
+                local hip_version
+                hip_version=$(/opt/rocm/bin/hipcc --version 2>/dev/null | head -1) || hip_version="unknown"
+                ok "HIP: ${hip_version}"
+            fi
+            # PyTorch ROCm (only during install, skip in verify-only mode)
+            if [[ "${VERIFY_ONLY}" != "true" ]] && command -v uv >/dev/null 2>&1; then
+                info "Testing PyTorch ROCm..."
+                local test_project="${HOME}/gpu-test-rocm-verify"
+                ( run "rm -rf ${test_project}" ) || true
+                ( run "uv init ${test_project} --python 3.12" ) || true
+                cd "${test_project}"
+                if ( run "uv add torch --index-url https://download.pytorch.org/whl/rocm6.2" >/dev/null 2>&1 ); then
+                    if ( run "uv run python -c 'import torch; print(f\"PyTorch: {torch.__version__}, ROCm: {torch.version.hip}, GPU: {torch.cuda.is_available()}\")'" 2>/dev/null ); then
+                        ok "PyTorch ROCm working"
+                    else
+                        warn "PyTorch ROCm not available"
+                    fi
+                else
+                    warn "PyTorch ROCm install failed"
+                fi
+                cd "${HOME}"
+                ( run "rm -rf ${test_project}" ) || true
+            elif [[ "${VERIFY_ONLY}" == "true" ]]; then
+                skip_test "PyTorch ROCm (skipped in verify-only mode)"
+            fi
         fi
     fi
     
@@ -976,7 +1193,6 @@ main() {
     
     # Run installation sections
     install_core_tools
-    install_shell_zsh
     install_docker
     install_vscode
     install_nodejs
@@ -996,7 +1212,7 @@ main() {
     section "SETUP COMPLETE"
     info "Log saved to: ${LOG_FILE}"
     info "Next steps:"
-    echo "  1. Log out and back in (or run: exec zsh) for shell/group changes"
+    echo "  1. Restart shell (or run: exec bash) for alias/group changes"
     echo "  2. Add your SSH public key to GitHub/GitLab:"
     echo "     cat ~/.ssh/id_ed25519.pub"
     echo "  3. Configure Git user:"
