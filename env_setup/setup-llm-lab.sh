@@ -5,9 +5,10 @@
 # ==============================================================================
 # Usage:
 #   chmod +x setup-llm-lab.sh
-#   ./setup-llm-lab.sh           # Full install + verify
-#   ./setup-llm-lab.sh --verify  # Verification only
-#   ./setup-llm-lab.sh --help    # Show options
+#   ./setup-llm-lab.sh             # Full install + verify
+#   ./setup-llm-lab.sh --verify    # Full verification (all tools)
+#   ./setup-llm-lab.sh --verify-gpu # GPU-only verification
+#   ./setup-llm-lab.sh --help      # Show all options
 # ==============================================================================
 
 set -euo pipefail
