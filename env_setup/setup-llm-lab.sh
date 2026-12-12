@@ -78,7 +78,7 @@ run_sudo() {
     return "${PIPESTATUS[0]}"
 }
 
-# Test assertion helpers
+# Test assertion helpers (use $((var+1)) to avoid set -e exit on zero result)
 assert_cmd() {
     local cmd="$1"
     local desc="${2:-$cmd}"
@@ -113,14 +113,14 @@ assert_cmd_output() {
 assert_file_exists() {
     local file="$1"
     local desc="${2:-$file}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [[ -f "${file}" ]]; then
         ok "${desc}"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
         return 0
     else
         err "${desc} (file not found: ${file})"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
         return 1
     fi
 }
@@ -128,14 +128,14 @@ assert_file_exists() {
 assert_dir_exists() {
     local dir="$1"
     local desc="${2:-$dir}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [[ -d "${dir}" ]]; then
         ok "${desc}"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
         return 0
     else
         err "${desc} (directory not found: ${dir})"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
         return 1
     fi
 }
@@ -144,14 +144,14 @@ assert_group_member() {
     local group="$1"
     local user="${2:-$USER}"
     local desc="${3:-User $user in group $group}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if groups "${user}" | grep -qw "${group}"; then
         ok "${desc}"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
         return 0
     else
         err "${desc}"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
         return 1
     fi
 }
@@ -159,22 +159,22 @@ assert_group_member() {
 assert_service_active() {
     local service="$1"
     local desc="${2:-Service $service active}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if systemctl is-active --quiet "${service}" 2>/dev/null; then
         ok "${desc}"
-        ((TESTS_PASSED++))
+        TESTS_PASSED=$((TESTS_PASSED + 1))
         return 0
     else
         err "${desc} (systemctl is-active ${service} failed)"
-        ((TESTS_FAILED++))
+        TESTS_FAILED=$((TESTS_FAILED + 1))
         return 1
     fi
 }
 
 skip_test() {
     local desc="$1"
-    ((TESTS_TOTAL++))
-    ((TESTS_SKIPPED++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
+    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
     warn "SKIP: ${desc}"
 }
 
@@ -241,7 +241,6 @@ pkg_install() {
 
 pkg_install_group() {
     if is_debian_like; then
-        # Debian/Ubuntu doesn't have groupinstall concept like dnf
         return 0
     elif is_rhel_like; then
         run_sudo "dnf group install -y $*"
